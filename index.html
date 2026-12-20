@@ -294,7 +294,84 @@ function loadDay(){
   const cutoff = dkey(new Date(Date.now() - 45*864e5));
   store.keys().filter(x => x.startsWith(DAYP) && x.slice(DAYP.length) < cutoff).forEach(x => store.del(x));
 }
-function save(){ store.set(KEY, db); store.set(DAYP + day.date, day); }
+/* ---------- keeping devices in step through the Mac mini helper ---------- */
+const DB_LOCAL = ['helperAt','helperErr','sleepSig','watchOn','askQueue','syncAt','syncErr','mtime'];
+const SET_LOCAL = ['helperUrl','helperKey','llmUrl','keepAwake'];
+const DAY_LOCAL = ['helperSig','watchSig','mtime'];
+const isPhone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function dbShared(o){ const c = {}; for (const k in o) if (!DB_LOCAL.includes(k)) c[k] = o[k]; c.settings = {}; for (const k in (o.settings || {})) if (!SET_LOCAL.includes(k)) c.settings[k] = o.settings[k]; return c; }
+function dayShared(o){ const c = {}; for (const k in o) if (!DAY_LOCAL.includes(k)) c[k] = o[k]; return c; }
+let lastDbStr = null, lastDayStr = {}, applyingRemote = false, dataTimer = null, dataBusy = false;
+function save(){
+  const ds = JSON.stringify(dbShared(db)); if (lastDbStr !== null && ds !== lastDbStr){ db.mtime = Date.now(); dataDirty(); } lastDbStr = ds;
+  const ys = JSON.stringify(dayShared(day)); if (lastDayStr[day.date] !== undefined && ys !== lastDayStr[day.date]){ day.mtime = Date.now(); dataDirty(); } lastDayStr[day.date] = ys;
+  saveRaw();
+}
+function putDay(k, rec){ if (k === day.date && rec !== day){ day = rec; save(); return; } if (k === day.date){ save(); return; } rec.mtime = Date.now(); store.set(DAYP + k, rec); dataDirty(); }
+function dataDirty(){ if (applyingRemote) return; clearTimeout(dataTimer); dataTimer = setTimeout(() => syncData(false), 4000); }
+function dataPieces(){
+  const out = {db:{mtime:db.mtime || 0, data:dbShared(db)}};
+  store.keys().filter(x => x.startsWith(DAYP)).forEach(x => { const k = x.slice(DAYP.length); const rec = k === day.date ? day : store.get(x); if (rec) out['day:' + k] = {mtime:rec.mtime || 0, data:dayShared(rec)}; });
+  if (!out['day:' + day.date]) out['day:' + day.date] = {mtime:day.mtime || 0, data:dayShared(day)};
+  return out;
+}
+function applyRemote(pieces, have){
+  let n = 0, today = false;
+  applyingRemote = true;
+  try {
+    Object.entries(pieces || {}).forEach(([k, p]) => {
+      if (!p || !p.data || !(p.mtime > (have[k] || 0))) return;
+      if (k === 'db'){
+        const loc = {}; DB_LOCAL.forEach(x => { if (db[x] !== undefined) loc[x] = db[x]; }); const sl = {}; SET_LOCAL.forEach(x => { if (db.settings[x] !== undefined) sl[x] = db.settings[x]; });
+        Object.keys(db).forEach(x => { if (!DB_LOCAL.includes(x)) delete db[x]; });
+        Object.assign(db, p.data, loc); db.settings = Object.assign({}, p.data.settings || {}, sl); db.mtime = p.mtime; n++;
+        lastDbStr = JSON.stringify(dbShared(db));
+      } else if (k.startsWith('day:')){
+        const dk = k.slice(4);
+        if (dk === day.date){ const loc = {}; DAY_LOCAL.forEach(x => { if (day[x] !== undefined) loc[x] = day[x]; }); Object.keys(day).forEach(x => delete day[x]); Object.assign(day, p.data, loc); day.mtime = p.mtime; lastDayStr[dk] = JSON.stringify(dayShared(day)); today = true; }
+        else store.set(DAYP + dk, Object.assign({}, p.data, {mtime:p.mtime}));
+        n++;
+      }
+    });
+    if (n) saveRaw();
+  } finally { applyingRemote = false; }
+  return {n, today};
+}
+function usedHere(){ return (db.charter && db.charter.versions && db.charter.versions.length > 0) || store.keys().concat([DAYP + day.date]).some(x => { const r = x === DAYP + day.date ? day : store.get(x); return x.startsWith(DAYP) && r && (Object.keys(r.items || {}).length || (r.skip || []).length || (r.extra || []).length || r.topCall); }); }
+async function postData(url, key, body){
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
+  const res = await fetch(url + '/data', {method:'POST', signal:ctl.signal, headers:{'Content-Type':'application/json', 'X-Ray-Key':key}, body:JSON.stringify(body)});
+  clearTimeout(to); if (!res.ok) throw new Error('helper answered ' + res.status); return res.json();
+}
+async function syncData(force){
+  const url = (db.settings.helperUrl || '').replace(/\/+$/,''), key = db.settings.helperKey || '';
+  if (!url || !key || dataBusy) return;
+  dataBusy = true; const started = Date.now();
+  try {
+    let r = {n:0};
+    if (!db.syncAt){
+      // first time on this device: join what the helper already holds, or share this device's data if it holds nothing
+      const j = await postData(url, key, {have:{}, pieces:{}});
+      if (j.pieces && j.pieces.db){ r = applyRemote(j.pieces, {}); }
+      else if (usedHere()){
+        const now = Date.now(); if (!db.mtime) db.mtime = now; if (!day.mtime) day.mtime = now;
+        store.keys().filter(x => x.startsWith(DAYP)).forEach(x => { const rec = store.get(x); if (rec && !rec.mtime && x !== DAYP + day.date){ rec.mtime = now; store.set(x, rec); } });
+        saveRaw(); const all = dataPieces(), have = {};
+        Object.entries(all).forEach(([k, p]) => have[k] = p.mtime);
+        await postData(url, key, {have, pieces:all});
+      } else { db.syncErr = 'waiting for your other device to share first'; store.set(KEY, db); if (force) toast('Open Ray on your iPhone at home first, so this device can take its data', false); return; }
+    } else {
+      const all = dataPieces(), have = {}, send = {};
+      Object.entries(all).forEach(([k, p]) => { have[k] = p.mtime; if (p.mtime && p.mtime > db.syncAt - 2000) send[k] = p; });
+      const j = await postData(url, key, {have, pieces:send}); r = applyRemote(j.pieces, have);
+    }
+    db.syncAt = started; db.syncErr = ''; store.set(KEY, db);
+    if (r.n && !ui.sheet) render();
+    if (force) toast(r.n ? 'Brought in changes from your other device' : 'In step with your other devices', false);
+  } catch(e){ db.syncErr = e.name === 'AbortError' ? 'not reached' : (e.message || 'not reached'); store.set(KEY, db); if (force) toast('Couldn’t reach your Mac mini. Are you on home Wi-Fi?', false); }
+  finally { dataBusy = false; }
+}
+function saveRaw(){ store.set(KEY, db); store.set(DAYP + day.date, day); }
 function snap(){ undoStack.push(JSON.stringify({db, day})); if (undoStack.length > 40) undoStack.shift(); }
 function undo(){
   const s = undoStack.pop(); if (!s) return;
@@ -327,7 +404,7 @@ function orderedItems(r){
   ord.forEach(id => { if (map.has(id)) { out.push(map.get(id)); map.delete(id); } });
   map.forEach(v => out.push(v)); return out.filter(keep);
 }
-function extraRoutines(){ return (day.extra || []).map(x => ({id:'x_' + x.id, name:'Catch-up', area:x.area, days:[], extra:true, anchor:{type:'time', min:x.at}, items:[{id:x.id, title:x.title, min:x.min, small:x.small || 0, note:x.from ? 'Skipped ' + x.from : ''}]})); }
+function extraRoutines(){ return (day.extra || []).map(x => ({id:'x_' + x.id, name:x.planned ? 'Planned' : 'Catch-up', area:x.area, days:[], extra:true, anchor:{type:'time', min:x.at}, items:[{id:x.id, title:x.title, min:x.min, small:x.small || 0, note:x.from ? 'Skipped ' + x.from : ''}]})); }
 function todaysRoutines(){
   const base = db.routines.filter(r => (r.days.includes(dow) && !day.skip.includes(r.id)) || day.add.includes(r.id)).concat(extraRoutines().filter(r => !day.skip.includes(r.id)), syncRoutines().filter(r => !day.skip.includes(r.id)));
   const mv = day.moved || {}, syn = [];
@@ -433,7 +510,7 @@ function focusOf(groups){
 const BLOCK = 100;
 function blocksFor(d){
   // 100-minute blocks lined up so one starts at blockAt (9:00 by default); keep those with 30+ waking minutes
-  const s = sleepOf(d), at = db.settings.blockAt != null ? db.settings.blockAt : 540, fill = (db.settings.blockFill || 75) / 100;
+  const s = sleepOf(d), at = db.settings.blockAt != null ? db.settings.blockAt : 540, fill = Math.max(40, (db.settings.blockFill || 75) - (day && day.light && d === dow ? 15 : 0)) / 100;
   let start = at - Math.ceil((at - s.wake) / BLOCK) * BLOCK; const out = [];
   for (let t = start; t < s.bed; t += BLOCK){ const a = Math.max(t, s.wake), b = Math.min(t + BLOCK, s.bed); if (b - a >= 30) out.push({s:t, e:t + BLOCK, ws:a, we:b, cap:(b - a) * fill}); }
   return out;
@@ -668,6 +745,10 @@ function parseCommand(text){
     let m;
     if (/^(?:catch ?up|sweep|sort skipped)/.test(c)){ out.push({type:'sweep'}); continue; }
     if (/\b(kids|children|boys)\b.*\b(home|off school|no school|sick)\b|\bsnow day\b|\bschool (is )?(closed|off)\b|\bno school\b/.test(c)){ out.push({type:'kids', days: /\b(week|break|holidays?|vacation)\b/.test(c) ? 7 - ((dow + 6) % 7) : /\btomorrow\b/.test(c) ? 0 : 1}); continue; }
+    if ((m = c.match(/^(?:add|plan|put)\s+(.{2,60}?)\s+(?:on|for)\s+(tomorrow|sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat)[a-z]*(?:\s+(?:for\s+)?(\d+)\s*(m|min|mins|minutes|h|hr|hours?))?$/)) || (m = c.match(/^(?:on|for)\s+(tomorrow|sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat)[a-z]*\s+(?:add|plan)\s+(.{2,60}?)(?:\s+(?:for\s+)?(\d+)\s*(m|min|mins|minutes|h|hr|hours?))?$/))){
+      let title = m[1], dn = m[2]; if (/^(tomorrow|sun|mon|tue|wed|thu|fri|sat)/.test(title) && !/^(tomorrow|sun|mon|tue|wed|thu|fri|sat)/.test(dn)){ [title, dn] = [dn, title]; }
+      const idx = dn === 'tomorrow' ? (dow + 1) % 7 : ['sun','mon','tue','wed','thu','fri','sat'].indexOf(dn.slice(0,3));
+      if (idx >= 0){ const ahead = ((idx - dow + 7) % 7) || 7; out.push({type:'ahead', dk:aheadKey(ahead), title:title.replace(/^(a|an|the)\s+/, ''), min: m[3] ? toMinutes(Number(m[3]), m[4]) : 30}); continue; } }
     if ((m = c.match(/^(?:i want to try|try list|idea|someday|maybe try|add to try list)[:\s]+(.{2,60})$/)) || (m = c.match(/^try\s+(?!list\b)(.{2,60})$/))){ out.push({type:'idea', text:m[1].trim()}); continue; }
     if ((m = c.match(/^(?:i have\s+)?(?:a\s+)?(?:meeting|busy|call|blocked)\s+(?:from\s+)?([\d:]+\s*(?:am|pm|a|p)?|noon)\s*(?:to|-|until|till)\s*([\d:]+\s*(?:am|pm|a|p)?|noon)$/))){
       const a = parseTime(m[1]), b = parseTime(m[2]); if (a != null && b != null && b > a) out.push({type:'busy', s:a, e:b}); else unknown.push(c); continue; }
@@ -723,6 +804,7 @@ function describe(a){
     case 'squeeze': return a.mode === 'top' ? 'Cut today to the top items' : 'Squeeze the rest of today';
     case 'sweep': return 'Sort skipped steps from this week';
     case 'idea': return 'Add “' + a.text + '” to your Try list';
+    case 'ahead': return 'Add “' + a.title + '” ' + (aheadName(a.dk) === 'Tomorrow' ? 'tomorrow' : 'on ' + aheadName(a.dk)) + ' (' + dur(a.min) + ')';
     case 'kids': return a.days > 1 ? 'Kids-home days for the rest of this week: top 3 each day, small size' : a.days === 0 ? 'Tomorrow is a kids-home day' : 'Kids-home day today: your top 3, small size';
     case 'busy': return 'Plan around a meeting ' + fmt(a.s) + ' to ' + fmt(a.e);
   }
@@ -733,6 +815,7 @@ function validAction(a){
   if (!a || typeof a !== 'object') return false;
   if (['skip','setMin','small','done','start','plus'].includes(a.type)) return keys.has(a.key) && (a.type !== 'setMin' || (a.min > 0 && a.min < 600)) && (a.type !== 'plus' || (a.min > 0 && a.min < 240));
   if (['skipRoutine','addRoutine'].includes(a.type)) return ids.has(a.id);
+  if (a.type === 'ahead') return typeof a.title === 'string' && a.title.trim().length > 1 && a.dk > day.date && a.dk <= aheadKey(7) && a.min > 0 && a.min <= 240;
   if (a.type === 'moveTo') return ids.has(a.id) && typeof a.time === 'number' && a.time >= 0 && a.time < 1440;
   if (a.type === 'shift') return ids.has(a.id) && Math.abs(a.min) < 600;
   if (a.type === 'late') return a.min > 0 && a.min < 600;
@@ -744,7 +827,9 @@ function validAction(a){
 }
 function applyActions(acts){
   const kd = acts.find(a => a.type === 'kids');
-  if (kd){ closeSheet(); if (kd.days === 0){ const k2 = dkey(new Date(dayStart + 36*3600e3)); const rec = store.get(DAYP + k2) || emptyDay(k2); rec.kidsDay = true; store.set(DAYP + k2, rec); toast('Tomorrow is a kids-home day'); } else kidsDayOn(kd.days); acts = acts.filter(a => a !== kd); if (!acts.length) return; }
+  const ah = acts.filter(a => a.type === 'ahead');
+  if (ah.length){ snap(); ah.forEach(a => addAhead(a.dk, a.title.trim(), a.min)); acts = acts.filter(a => a.type !== 'ahead'); if (!acts.length && !kd){ closeSheet(); render(); toast(ah.length === 1 ? describe(ah[0]).replace(/^Add/, 'Added') : 'Added ' + ah.length + ' steps ahead'); return; } }
+  if (kd){ closeSheet(); if (kd.days === 0){ const k2 = dkey(new Date(dayStart + 36*3600e3)); const rec = store.get(DAYP + k2) || emptyDay(k2); rec.kidsDay = true; putDay(k2, rec); toast('Tomorrow is a kids-home day'); } else kidsDayOn(kd.days); acts = acts.filter(a => a !== kd); if (!acts.length) return; }
   const sq = acts.find(a => a.type === 'squeeze' || a.type === 'sweep'); const rest = acts.filter(a => a.type !== 'squeeze' && a.type !== 'sweep');
   if (rest.length){
     snap();
@@ -850,19 +935,67 @@ function startDictation(){
 /* ---------- meetings from your calendar (busy times only, no titles) ---------- */
 const MONS = {jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
 function to24(h, ap){ h = Number(h); if (ap){ ap = ap.toLowerCase(); if (ap[0] === 'p' && h < 12) h += 12; if (ap[0] === 'a' && h === 12) h = 0; } return h; }
-function parseBusyText(txt){
-  const byDay = {}; let n = 0;
-  txt.replace(/[\u202f\u00a0]/g,' ').split(/\r?\n+/).forEach(line => {
-    const pts = [];
+function datesIn(line){
+  const pts = [];
     line.replace(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::\d{2})?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/g, (m,y,mo,d,h,mi,tz) => { pts.push(tz ? new Date(m.replace(' ','T')) : new Date(+y, +mo-1, +d, +h, +mi)); });
     line.replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4}),?(?:\s+at)?\s+(\d{1,2}):(\d{2})\s*(am|pm|a\.m\.|p\.m\.)?/gi, (m,mo,d,y,h,mi,ap) => { pts.push(new Date(+y, MONS[mo.toLowerCase()], +d, to24(h,ap), +mi)); });
     line.replace(/\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+(\d{4}),?(?:\s+at)?\s+(\d{1,2}):(\d{2})\s*(am|pm)?/gi, (m,d,mo,y,h,mi,ap) => { pts.push(new Date(+y, MONS[mo.toLowerCase()], +d, to24(h,ap), +mi)); });
+  return pts;
+}
+function parseBusyText(txt){
+  const byDay = {}; let n = 0;
+  txt.replace(/[\u202f\u00a0]/g,' ').split(/\r?\n+/).forEach(line => {
+    const pts = datesIn(line);
     if (pts.length >= 2 && !isNaN(pts[0]) && !isNaN(pts[1]) && pts[1] > pts[0]){
       const a = pts[0], b = pts[1]; const dk = dkey(a); const s = (a - midnight(a)) / 60000; const e = Math.min(1440, (b - midnight(a)) / 60000);
       if (e - s >= 5 && e - s < 720){ (byDay[dk] = byDay[dk] || []).push([s, e]); n++; }
     }
   });
   return {byDay, n};
+}
+/* ---------- real sleep from your Watch (Health → Shortcut → Ray) ---------- */
+function parseSleepText(txt){
+  // one sample per line: start | end | value (Core, Deep, REM, Asleep, Awake, In Bed). Keyed by the morning it ends.
+  const nights = {};
+  txt.replace(/[\u202f\u00a0]/g,' ').split(/\r?\n+/).forEach(line => {
+    const pts = datesIn(line); if (pts.length < 2 || isNaN(pts[0]) || isNaN(pts[1]) || pts[1] <= pts[0] || pts[1] - pts[0] > 16*3600e3) return;
+    if (/awake/i.test(line)) return;
+    const kind = /in ?bed/i.test(line) ? 'bed' : 'sleep';
+    const k = dkey(new Date(pts[1].getTime() + 6*3600e3));
+    ((nights[k] = nights[k] || {sleep:[], bed:[]})[kind]).push([pts[0].getTime(), pts[1].getTime()]);
+  });
+  const out = {};
+  Object.entries(nights).forEach(([k, n]) => {
+    const list = (n.sleep.length ? n.sleep : n.bed).sort((a,b) => a[0] - b[0]);
+    let tot = 0, cs = null, ce = null;
+    list.forEach(([a,b]) => { if (ce == null || a > ce){ if (ce != null) tot += ce - cs; cs = a; ce = b; } else ce = Math.max(ce, b); });
+    if (ce != null) tot += ce - cs;
+    const st = new Date(list[0][0]), en = new Date(Math.max(...list.map(x => x[1])));
+    const min = Math.round(tot / 60000); if (min < 30) return;
+    out[k] = {min, bed:st.getHours()*60 + st.getMinutes(), wake:en.getHours()*60 + en.getMinutes()};
+  });
+  return out;
+}
+function importSleep(txt){
+  const got = parseSleepText(txt || ''); const ks = Object.keys(got); if (!ks.length) return 0;
+  db.sleepLog = db.sleepLog || {}; ks.forEach(k => db.sleepLog[k] = got[k]);
+  const cutoff = dkey(new Date(Date.now() - 21*864e5)); Object.keys(db.sleepLog).forEach(k => { if (k < cutoff) delete db.sleepLog[k]; });
+  save(); checkSleep(); return ks.length;
+}
+function lastNight(){ return (db.sleepLog || {})[day.date]; }
+function checkSleep(){
+  const n = lastNight(); if (!n || day.sleepSeen) return;
+  day.sleepSeen = true;
+  if (n.min < (db.settings.sleepGoal || 420) && nowMin() < 780 && !day.lightOff){ day.light = true; }
+  save();
+}
+function sleepSheet(){
+  ui.sheet = {kind:'sleep'};
+  openSheet(`<h2>Last night’s sleep</h2>
+    <p class="muted small" style="margin-top:-6px">Your “Sleep for Ray” Shortcut sends this from your Watch each morning through the Mac mini. If it couldn’t, run it and paste here.</p>
+    <button class="btn primary full" data-act="sleepPaste">Paste from my Shortcut</button>
+    <div class="field" style="margin-top:12px"><label>Or paste here</label><textarea class="inp" id="sleepText" rows="4" placeholder="One sleep sample per line: start, end, stage"></textarea></div>
+    <div class="btns" style="justify-content:flex-start;margin-top:0"><button class="btn on" data-act="sleepUse">Use pasted text</button><button class="btn" data-act="close">Close</button></div>`);
 }
 function importBusy(txt){
   const {byDay, n} = parseBusyText(txt);
@@ -962,7 +1095,7 @@ function applySweep(){
     if (c.choice === 'add' && c.slot){
       const x = {id:c.it.id, title:c.it.title, min:c.it.min, small:c.it.small || 0, area:c.area, at:c.slot.at, from:c.day};
       if (c.slot.dk === day.date){ day.extra.push(x); }
-      else { const rec = store.get(DAYP + c.slot.dk) || emptyDay(c.slot.dk); rec.extra = rec.extra || []; rec.extra.push(x); store.set(DAYP + c.slot.dk, rec); }
+      else { const rec = store.get(DAYP + c.slot.dk) || emptyDay(c.slot.dk); rec.extra = rec.extra || []; rec.extra.push(x); putDay(c.slot.dk, rec); }
       added++;
     } else dropped++;
   });
@@ -992,10 +1125,11 @@ async function syncHelper(force){
   try {
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 6000);
     const res = await fetch(url + '/sync', {method:'POST', signal:ctl.signal, headers:{'Content-Type':'application/json', 'X-Ray-Key':key},
-      body:JSON.stringify({date:day.date, steps:rows.map(r => ({h:Math.floor(r.s/60), m:Math.round(r.s%60) % 60, title:r.title, key:day.date + '/' + r.key}))})});
+      body:JSON.stringify({date:day.date, readOnly:!isPhone, steps:rows.map(r => ({h:Math.floor(r.s/60), m:Math.round(r.s%60) % 60, title:r.title, key:day.date + '/' + r.key}))})});
     clearTimeout(to);
     if (!res.ok) throw new Error('helper answered ' + res.status);
     const j = await res.json(); db.helperAt = Date.now(); db.helperErr = ''; day.helperSig = sig; day.watchSig = sig;
+    if (j.sleep && j.sleep !== db.sleepSig){ db.sleepSig = j.sleep; const had = !!lastNight(); importSleep(j.sleep); if (!had && lastNight()) setTimeout(render, 50); }
     const done = (j.done || []).filter(k => k.startsWith(day.date + '/')).map(k => k.slice(day.date.length + 1));
     const f = focusOf(plan()); let n = 0;
     done.forEach(k => { const r = f.rows.find(x => x.key === k); if (r && r.status !== 'done' && r.status !== 'skipped'){ const s2 = st(k); s2.status = 'done'; if (day.active && day.active.key === k){ s2.start = day.active.start; s2.end = Date.now(); day.active = null; } n++; } });
@@ -1284,6 +1418,7 @@ function render(){
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('sel', b.dataset.tab === ui.tab));
   const v = $('#view');
   if (ui.tab === 'today' && day.kidsDay && !day.kidsDone){ kidsDayOn(1); return; }
+  checkSleep();
   if (ui.tab === 'today'){ runGrouping(false); v.innerHTML = ui.full ? renderFull() : renderToday(); }
   else if (ui.tab === 'routines') v.innerHTML = renderRoutines();
   else if (ui.tab === 'charter') v.innerHTML = renderCharter();
@@ -1324,6 +1459,7 @@ function renderToday(){
   if (db.experiment && db.experiment.until <= day.date) h += `<div class="chip soft"><span>Your 3 weeks of “${esc(db.experiment.text)}” are up. Keep it?</span><span class="row" style="gap:6px"><button class="btn" data-act="tryKeep">Keep</button><button class="btn" data-act="tryDrop">Drop</button></span></div>`;
   experimentsDue().forEach(r => h += `<div class="chip soft"><span>Your experiment “${esc(r.name)}” has ended. Keep it?</span><span class="row" style="gap:6px"><button class="btn" data-act="expKeep" data-k="${r.id}">Keep</button><button class="btn" data-act="expDrop" data-k="${r.id}">Drop</button></span></div>`);
   const tmr = new Date(dayStart + 36*3600e3), tk = dkey(tmr), tRec = store.get(DAYP + tk);
+  if (day.light && lastNight()) h += `<div class="chip soft"><span>You slept ${dur(lastNight().min)}, so I planned today lighter: about ${Math.max(40, db.settings.blockFill - 15)} minutes in each block.</span><button class="btn" data-act="lightOff">Plan normally</button></div>`;
   if (grp(tmr.getDay()) === 'weekday' && nm >= sleepOf(dow).bed - 75 && nm < sleepOf(dow).bed + 60 && !(tRec && tRec.topCall)) h += `<div class="chip soft"><span>Pick tomorrow’s top call for your first block</span><button class="btn" data-act="plan">Pick</button></div>`;
   if (day.kidsDay) h += `<div class="chip soft"><span>Kids-home day. Family first, and your top 3 are enough.</span><button class="btn" data-act="kidsOff">Normal day</button></div>`;
   if (win) h += `<div class="chip soft"><span>Today is a win when the top ${win.total} are done</span><b>${win.done} of ${win.total}</b></div>`;
@@ -1416,7 +1552,7 @@ function kidsDayOn(days){
   snap(); const keys = []; day.kidsDone = true;
   for (let i = 0; i < days; i++){
     const d = new Date(dayStart + i*864e5 + 3600e3); if (grp(d.getDay()) === 'weekend') continue; const k = dkey(d);
-    if (i === 0) day.kidsDay = true; else { const rec = store.get(DAYP + k) || emptyDay(k); rec.kidsDay = true; store.set(DAYP + k, rec); }
+    if (i === 0) day.kidsDay = true; else { const rec = store.get(DAYP + k) || emptyDay(k); rec.kidsDay = true; putDay(k, rec); }
     keys.push(k);
   }
   const tp = previewTop();
@@ -1525,6 +1661,10 @@ function renderSettings(){
       <div class="small" style="margin-top:6px">Up at <b>${fmt((p.bed + p.hours) % 1440)}</b>${low ? ' · under your 7 hours' : ''}</div></div>`; };
   const today = new Date(dayStart).getDay();
   const week = [0,1,2,3,4,5,6].map(d => { const n = nightOf(d); return {d, bed:n.bed, hrs:n.hours, wake:(n.bed + n.hours) % 1440}; });
+  const log = db.sleepLog || {};
+  const slept = [0,1,2,3,4,5,6].map(d => { const back = ((today - d + 7) % 7) || 7; return log[dkey(new Date(dayStart - (back - 1)*864e5 + 3600e3))] || null; });
+  const recent = Object.entries(log).filter(([k]) => k > dkey(new Date(dayStart - 7*864e5 + 3600e3)) && k <= day.date).map(([,v]) => v);
+  const sleptLine = recent.length ? `<div class="small" style="margin-top:8px">From your Watch: ${recent.length} night${recent.length > 1 ? 's' : ''}, about ${dur(Math.round(recent.reduce((a,v) => a + v.min, 0) / recent.length / 5) * 5)} on average${recent.filter(v => v.min < goal).length ? ', ' + recent.filter(v => v.min < goal).length + ' under 7 hours' : ''}.</div>` : `<div class="muted small" style="margin-top:8px">Real sleep from your Watch shows here once the “Sleep for Ray” Shortcut is set up. <button class="link" style="padding:0" data-act="sleepIn">Paste it now</button></div>`;
   let h = header({title:'Settings'});
   h += `<div class="card"><div class="label">Sleep</div>${prof('school', 'School nights', 'Sunday to Thursday')}${prof('loose', 'Weekend nights', 'Friday and Saturday, a little looser')}
     <div class="label" style="margin:12px 0 6px">Your week</div>
@@ -1534,7 +1674,9 @@ function renderSettings(){
       <span class="muted" style="text-align:left">Sleep</span>${week.map(w => `<span style="height:${Math.round(w.hrs/12)}px;align-self:end;background:${w.hrs < goal ? 'var(--warn)' : 'var(--accent)'};opacity:.75;border-radius:4px"></span>`).join('')}
       <span></span>${week.map(w => `<span class="muted">${(w.hrs/60).toFixed(w.hrs % 60 ? 1 : 0)}h</span>`).join('')}
       <span class="muted" style="text-align:left">Up</span>${week.map(w => `<span>${fmt(w.wake).replace(/ [AP]M/, '')}</span>`).join('')}
+      ${slept.some(x => x) ? `<span class="muted" style="text-align:left">Slept</span>${slept.map(x => x ? `<span style="font-weight:600;${x.min < goal ? 'color:var(--warn)' : ''}">${(x.min/60).toFixed(1)}h</span>` : '<span class="muted">–</span>').join('')}` : ''}
     </div>
+    ${sleptLine}
     <div class="muted small" style="margin-top:8px">Each night sets the next morning. Your Apple Watch has its own sleep schedule in the Health app, so you may want to match it there.</div>
     <div class="muted small" style="margin-top:4px">Your waking day has ${blocksFor(2).length} blocks of 100 minutes on school days and ${blocksFor(6).length} on Saturdays.</div></div>`;
   h += `<div class="card"><div class="toggle"><span>Soft chime when a timer ends</span>${sw('sound', s.sound)}</div>
@@ -1548,10 +1690,10 @@ function renderSettings(){
     <div class="toggle"><span>Theme</span><div class="seg" style="width:190px">${['auto','light','dark'].map(t => `<button class="${s.theme===t?'sel':''}" data-act="theme" data-k="${t}">${t[0].toUpperCase()+t.slice(1)}</button>`).join('')}</div></div>
     <div class="toggle"><span>Clock</span><div class="seg" style="width:140px">${[12,24].map(t => `<button class="${s.clock===t?'sel':''}" data-act="clock" data-k="${t}">${t}h</button>`).join('')}</div></div></div>`;
   h += `<div class="card"><div class="label" style="margin-bottom:8px">Squeeze protects</div><div class="areas">${Object.entries(AREAS).map(([k,[n,c]]) => `<button class="${s.protect.includes(k)?'sel':''}" style="${s.protect.includes(k)?'background:'+c:''}" data-act="protect" data-k="${k}">${n}</button>`).join('')}</div><div class="muted small" style="margin-top:8px">Protected areas never shrink or get cut. Bedtime is always protected.</div></div>`;
-  h += `<div class="card"><div class="label" style="margin-bottom:8px">Mac mini helper (optional)</div><p class="muted small" style="margin-top:0">On home Wi-Fi, Ray keeps your Watch reminders up to date and brings back what you tick on the Watch. Away from home it waits. Setup is in the helper’s README.</p>
+  h += `<div class="card"><div class="label" style="margin-bottom:8px">Mac mini helper (optional)</div><p class="muted small" style="margin-top:0">On home Wi-Fi, Ray keeps your Watch reminders up to date, brings back what you tick on the Watch and last night’s sleep, and keeps this device in step with your others. Away from home it waits. Setup is in the helper’s README.</p>
     <div class="field"><label>Address</label><input class="inp" data-txt="helperUrl" placeholder="https://mac-mini.local:8787" value="${esc(s.helperUrl || '')}"></div>
     <div class="field"><label>Key</label><input class="inp" data-txt="helperKey" style="-webkit-text-security:disc" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="From token.txt on your Mac mini" value="${esc(s.helperKey || '')}"></div>
-    <div class="row"><span class="grow muted small">${db.helperAt ? 'Last synced ' + Math.max(1, Math.round((Date.now() - db.helperAt)/60000)) + ' min ago' : 'Not synced yet'}${db.helperErr ? ' · last try: ' + esc(db.helperErr) : ''}</span><button class="btn on" style="min-height:34px;padding:6px 12px" data-act="helperSync">Sync now</button></div></div>`;
+    <div class="row"><span class="grow muted small">${db.helperAt ? 'Last synced ' + Math.max(1, Math.round((Date.now() - db.helperAt)/60000)) + ' min ago' : 'Not synced yet'}${db.helperErr ? ' · last try: ' + esc(db.helperErr) : ''}${db.syncAt ? '<br>Devices in step ' + Math.max(1, Math.round((Date.now() - db.syncAt)/60000)) + ' min ago' : ''}${isPhone ? '' : '<br>This device reads Watch ticks but leaves the reminders to your iPhone.'}</span><button class="btn on" style="min-height:34px;padding:6px 12px" data-act="helperSync">Sync now</button></div></div>`;
   h += `<div class="card"><div class="label" style="margin-bottom:8px">Your own model (optional)</div><p class="muted small" style="margin-top:0">Ray understands common phrases by itself. For freer wording it asks Ollama on your Mac mini, through the helper above, whenever you’re on home Wi-Fi. Away from home it saves what it didn’t catch and reads it once you’re back. Leave the address empty for that, or put in another https address to use a different model.</p>
     <div class="field"><label>Address</label><input class="inp" data-txt="llmUrl" placeholder="https://your-mac.example.ts.net" value="${esc(s.llmUrl || '')}"></div>
     <div class="field" style="margin:0"><label>Model</label><input class="inp" data-txt="llmModel" placeholder="llama3.2" value="${esc(s.llmModel || '')}"></div></div>`;
@@ -1632,24 +1774,44 @@ function intentSheet(i, dateKey){
   target.intents = target.intents || {};
   const b = blocksInfo(); const pool = focusPool();
   ui.sheet = {kind:'intent', i, dateKey};
-  openSheet(`<h2>Block ${i+1}${dateKey ? ' tomorrow' : ''}</h2><div class="muted" style="margin:-8px 0 12px"></div>
+  openSheet(`<h2>Block ${i+1}${dateKey ? ', ' + aheadName(dateKey).toLowerCase().replace(/^\w/, c => c.toUpperCase()) : ''}</h2><div class="muted" style="margin:-8px 0 12px"></div>
     <div class="field"><label>Intention, in a few words</label><input class="inp" id="intentInp" maxlength="60" value="${esc(target.intents[i] || '')}" placeholder="What this block is for"></div>
     ${pool.length ? `<div class="chips">${pool.map(p => `<button data-act="intentChip" data-v="${esc(p.name)}">${esc(p.name)}</button>`).join('')}</div>` : ''}
     <div class="btns"><button class="btn primary" data-act="intentSave">Save</button>${target.intents[i] ? '<button class="btn" data-act="intentClear">Clear</button>' : ''}<button class="btn" data-act="close">Cancel</button></div>`);
 }
 function saveIntent(text){
   const {i, dateKey} = ui.sheet; snap();
-  if (dateKey){ const t = store.get(DAYP + dateKey) || emptyDay(dateKey); t.intents = t.intents || {}; if (text) t.intents[i] = text; else delete t.intents[i]; store.set(DAYP + dateKey, t); closeSheet(); planTomorrow(); toast('Saved for tomorrow'); return; }
+  if (dateKey){ const t = store.get(DAYP + dateKey) || emptyDay(dateKey); t.intents = t.intents || {}; if (text) t.intents[i] = text; else delete t.intents[i]; putDay(dateKey, t); closeSheet(); planTomorrow(dateKey); toast('Saved for ' + aheadName(dateKey).toLowerCase().replace('day', 'day')); return; }
   if (text) day.intents[i] = text; else delete day.intents[i];
   save(); closeSheet(); render(); toast(text ? 'Intention set' : 'Intention cleared');
 }
-function planTomorrow(){
-  const d = new Date(dayStart + 36*3600e3); const k = dkey(d); const t = store.get(DAYP + k) || emptyDay(k); const L = blocksFor(d.getDay());
+function aheadKey(n){ return dkey(new Date(dayStart + n*864e5 + 12*3600e3)); }
+function aheadName(k){ const d = new Date(k + 'T12:00:00'); const n = Math.round((midnight(d) - dayStart) / 864e5); return n === 1 ? 'Tomorrow' : DAYL[d.getDay()]; }
+function planTomorrow(k){
+  k = k || (ui.planKey && ui.planKey > day.date && ui.planKey <= aheadKey(7) ? ui.planKey : aheadKey(1)); ui.planKey = k;
+  const d = new Date(k + 'T12:00:00'); const t = store.get(DAYP + k) || emptyDay(k); const L = blocksFor(d.getDay());
+  const ex = (t.extra || []).filter(x => x.planned);
   ui.sheet = {kind:'plan', dateKey:k};
-  openSheet(`<h2>Plan tomorrow</h2><div class="muted" style="margin:-8px 0 12px">${DAYL[d.getDay()]} · pick an intention for the blocks that matter. Leave the rest open.</div>
+  openSheet(`<h2>Plan ${aheadName(k) === 'Tomorrow' ? 'tomorrow' : DAYL[d.getDay()]}</h2>
+    <div class="chips" style="margin:-6px 0 10px">${[1,2,3,4,5,6,7].map(n => { const kk = aheadKey(n), rec = store.get(DAYP + kk); const has = rec && (rec.topCall || (rec.extra || []).some(x => x.planned) || Object.keys(rec.intents || {}).length);
+      return `<button class="${kk === k ? 'sel' : ''}" data-act="planDay" data-d="${kk}">${n === 1 ? 'Tomorrow' : DAYL[new Date(kk + 'T12:00:00').getDay()].slice(0,3)}${has ? ' •' : ''}</button>`; }).join('')}</div>
+    <div class="muted" style="margin:0 0 12px">${MON[d.getMonth()]} ${d.getDate()} · set what matters and leave the rest open.</div>
     ${topCallField('topTomorrow', t.topCall)}
+    <div class="label" style="margin:14px 0 6px">One-off steps</div>
+    ${ex.map(x => `<div class="list-r" style="cursor:default"><span><b>${esc(x.title)}</b><div class="sub">${dur(x.min)} · ${blockLabel(x.at, L)}</div></span><button class="link" data-act="planDel" data-k="${x.id}">Remove</button></div>`).join('') || '<div class="muted small" style="margin-bottom:6px">None yet</div>'}
+    <div class="row" style="gap:6px;align-items:flex-end"><div class="field grow" style="margin:0"><label>Step</label><input class="inp" id="planTitle" maxlength="60" placeholder="Like “Call the dentist”"></div>
+      <div class="field" style="margin:0;width:76px"><label>Min</label><input class="inp" id="planMin" type="number" min="5" max="240" value="30"></div></div>
+    <div class="row" style="gap:6px;margin-top:6px"><select class="inp grow" id="planBlock">${L.map((b,i) => `<option value="${Math.ceil(b.ws/5)*5}"${b.ws === (L.find(x => x.ws >= (db.settings.blockAt || 540)) || L[0]).ws ? ' selected' : ''}>Block ${i+1}</option>`).join('')}</select><button class="btn on" data-act="planAdd">Add</button></div>
+    <div class="label" style="margin:14px 0 6px">Block intentions</div>
     ${L.map((_,i) => `<button class="list-r" data-act="intentTomorrow" data-i="${i}" data-d="${k}"><span><b>Block ${i+1}</b><div class="sub">${t.intents && t.intents[i] ? esc(t.intents[i]) : 'Open'}</div></span><span class="muted">›</span></button>`).join('')}
     <button class="btn full" data-act="close">Done</button>`);
+}
+function addAhead(k, title, min, at){
+  const d = new Date(k + 'T12:00:00'), wd = d.getDay(), L = blocksFor(wd);
+  if (at == null){ const b = L.find(b => b.ws >= (db.settings.blockAt || 540)) || L[0]; at = Math.ceil(b.ws/5)*5; }
+  const rec = store.get(DAYP + k) || emptyDay(k); rec.extra = rec.extra || [];
+  rec.extra.push({id:'p' + uid(), title:title.slice(0,60), min:clamp(Math.round(min || 30), 5, 240), small:0, area:(wd === 0 || wd === 6) ? 'home' : 'work', at, planned:true});
+  putDay(k, rec);
 }
 function fridaySheet(){
   const fk = fridayKey(); const n = db.notes[fk] || {lines:['','',''], sent:false, tests:{}, missed:''};
@@ -1744,11 +1906,18 @@ document.addEventListener('click', async e => {
     case 'intentSave': saveIntent($('#intentInp').value.trim()); break;
     case 'intentClear': saveIntent(''); break;
     case 'plan': planTomorrow(); break;
+    case 'planDay': planTomorrow(el.dataset.d); break;
+    case 'planAdd': { const k2 = ui.sheet && ui.sheet.dateKey; const tt = ($('#planTitle').value || '').trim(); if (!k2 || !tt){ $('#planTitle') && $('#planTitle').focus(); break; } addAhead(k2, tt, Number($('#planMin').value) || 30, Number($('#planBlock').value)); planTomorrow(k2); toast('Added to ' + aheadName(k2), false); break; }
+    case 'planDel': { const k2 = ui.sheet && ui.sheet.dateKey; const rec = store.get(DAYP + k2); if (rec){ rec.extra = (rec.extra || []).filter(x => x.id !== k); putDay(k2, rec); } planTomorrow(k2); break; }
+    case 'lightOff': snap(); day.light = false; day.lightOff = true; save(); render(); toast('Planning a normal day'); break;
+    case 'sleepIn': closeSheet(); setTimeout(sleepSheet, 10); break;
+    case 'sleepPaste': { let t = ''; try { t = await navigator.clipboard.readText(); } catch(err){} if (!t){ toast('Couldn’t read the clipboard. Paste into the box instead.', false); $('#sleepText') && $('#sleepText').focus(); break; } const n = importSleep(t); closeSheet(); render(); toast(n ? 'Sleep added for ' + n + ' night' + (n > 1 ? 's' : '') : 'No sleep found in the clipboard', n > 0); break; }
+    case 'sleepUse': { const n = importSleep(($('#sleepText') || {}).value || ''); closeSheet(); render(); toast(n ? 'Sleep added for ' + n + ' night' + (n > 1 ? 's' : '') : 'No sleep found in that text', n > 0); break; }
     case 'topChip': $('#' + k).value = el.dataset.v; break;
     case 'saveTop': {
       const val = $('#' + k).value.trim();
       if (k === 'topToday'){ snap(); day.topCall = val; save(); closeSheet(); render(); toast(val ? 'Top call set' : 'Top call cleared'); }
-      else { const dk = ui.sheet.dateKey; const t = store.get(DAYP + dk) || emptyDay(dk); t.topCall = val; store.set(DAYP + dk, t); toast(val ? 'Tomorrow’s top call is set' : 'Cleared', false); render(); }
+      else { const dk = ui.sheet.dateKey; const t = store.get(DAYP + dk) || emptyDay(dk); t.topCall = val; putDay(dk, t); toast(val ? 'Top call set for ' + aheadName(dk) : 'Cleared', false); render(); }
       break; }
     case 'focusInfo': { const f = todaysFocus(); if (f) openSheet(`<h2>${esc(f.name)}</h2><div class="card">${esc(f.full)}</div><p class="muted small">From “${esc(f.sec)}” in your charter. Weekdays rotate through this list.</p><button class="btn full" data-act="close">Close</button>`); break; }
     case 'friday': closeSheet(); setTimeout(fridaySheet, 10); break;
@@ -1775,7 +1944,7 @@ document.addEventListener('click', async e => {
     case 'sparkNext': day.spark = (day.spark || 0) + 1; save(); render(); break;
     case 'sparkGo': { snap(); const sp = sparkFor((day.spark || 0) + Number(day.date.slice(-2))); day.extra.push({id:'spark' + uid(), title:sp.slice(0, 60), min:20, small:10, area:'experiment', at:Math.ceil(nowMin()/5)*5}); save(); render(); toast('20 minutes on “' + sp + '”'); break; }
     case 'watch': sendToWatch(); render(); break;
-    case 'helperSync': syncHelper(true).then(render); break;
+    case 'helperSync': syncData(false).then(() => syncHelper(true)).then(render); break;
     case 'sleepH': { snap(); const pr = db.settings.sleep[k]; pr.hours = clamp(pr.hours + Number(el.dataset.n), 300, 660); save(); render(); break; }
     case 'tick': { const r = rowByKey(k); if (!r) break; act(r.status === 'done' ? 'reset' : 'done', k); break; }
     case 'fill': snap(); db.settings.blockFill = Number(k); save(); render(); toast('Planning ' + k + ' minutes per block'); break;
@@ -1820,7 +1989,7 @@ $('#fileBackup').addEventListener('change', async e => {
   try {
     const o = JSON.parse(await f.text()); if (!o.db || !Array.isArray(o.db.routines)) throw new Error('That isn’t a Ray backup');
     snap(); db = o.db; db.charter = db.charter || {versions:[], current:null}; db.notes = db.notes || {};
-    if (o.days) Object.entries(o.days).forEach(([k,v]) => store.set(DAYP + k, v));
+    if (o.days) Object.entries(o.days).forEach(([k,v]) => putDay(k, v));
     save(); loadDay(); render(); toast('Backup restored');
   } catch(err){ toast(err.message || 'Could not restore', false); }
 });
@@ -1874,21 +2043,22 @@ async function wake(){
     else if (lock){ await lock.release(); lock = null; }
   } catch(e){ lock = null; }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible'){ render(); syncHelper(false); } wake(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible'){ render(); syncData(false).then(() => syncHelper(false)); } wake(); });
 setInterval(() => { if (document.visibilityState === 'visible') syncHelper(false); }, 30000);
+setInterval(() => { if (document.visibilityState === 'visible') syncData(false); }, 60000);
 
 /* ---------- start ---------- */
 loadDay();
 if (window.ANCHOR_SEED_CHARTER && !db.charter.versions.length){
   try { const v = parseCharterText(window.ANCHOR_SEED_CHARTER, 'Starter copy from your PDF'); db.charter.versions.push(v); db.charter.current = v.id; } catch(e){}
 }
-save(); render(); wake(); setTimeout(() => syncHelper(false), 1500);
+save(); render(); wake(); setTimeout(() => syncData(false).then(() => syncHelper(false)), 1200);
 setInterval(tick, 1000);
 try { const q = new URLSearchParams(location.search); const say = q.get('say') || q.get('cmd'); if (say){ history.replaceState(null, '', location.pathname); setTimeout(() => runCommand(say), 300); } } catch(e){}
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')){
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
-window.__anchor = {get db(){return db;}, get day(){return day;}, plan, focusOf, parseCharterText, docxToMarkdown, unzip, act, parseCommand, describe, previewShrink, previewTop, applyActions, lateness, runCommand, syncHelper, closeSheet};
+window.__anchor = {get db(){return db;}, get day(){return day;}, plan, focusOf, parseCharterText, docxToMarkdown, unzip, act, parseCommand, describe, previewShrink, previewTop, applyActions, lateness, runCommand, syncHelper, closeSheet, importSleep, planTomorrow, render, syncData, store};
 })();
 </script>
 </body>
